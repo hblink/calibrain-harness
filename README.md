@@ -401,6 +401,17 @@ decision counts only if it starts after the previous counted decision's horizon 
 - **Execution:** implementation shortfall against the mainnet decision price, entry and stop
   slippage, fees, a market-impact proxy (our size against mainnet depth within 10 bp), markouts
   1/5/15 minutes after entry, maker fill rate, wait time and the R of missed maker entries.
+- **Overfitting (`ctb/evaluation/overfit.py`):** a forward test is a search — every model swapped
+  in and every threshold moved is a trial, and the harness reports the best of them. Three numbers
+  charge for that search. *Trials* counts distinct run configurations (`runs.config_json`), so two
+  identical runs are one trial. The *deflated Sharpe ratio* (Bailey & López de Prado 2014) is
+  P(true Sharpe > the Sharpe the best of N trials would show by luck), using the observed skew and
+  kurtosis; it says whether a result is a discovery or the maximum of a search. *PBO* — probability
+  of backtest overfitting, by combinatorially symmetric cross-validation (Bailey, Borwein, López de
+  Prado & Zhu 2015) — splits the closed-trade record into blocks, picks the best configuration
+  in-sample on half of them and ranks it out-of-sample on the other half. A PBO near 0.5 means the
+  in-sample winner is a coin flip. Both say "not computable yet", with what is missing, rather than
+  printing a zero.
 
 ## Demo trading and cost realism
 
