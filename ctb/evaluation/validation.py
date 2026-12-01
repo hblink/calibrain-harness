@@ -32,6 +32,7 @@ from ..costs import bracket_ev, outcome_cost_bp
 from ..db import DB
 from ..ensemble import blend_sources, norm_weights, source_probs
 from ..features import session_of
+from . import overfit
 
 BOOT = 400
 CI = (0.05, 0.95)
@@ -372,4 +373,8 @@ def compute(db: DB, *, run_id: int | None = None, model: str | None = None, deci
         "walk_forward": walk_forward(ind),
         "edge_vs_cost": edge_vs_cost(lab, set(by_dec)),
         "execution": execution(db, run_id, {d["id"]: d for d in decs}),
+        # Everything above measures one configuration. This asks whether that configuration is the
+        # best of many, which is the question a forward test exists to answer and the one a P&L
+        # curve cannot: the search that produced it is invisible in the equity line.
+        "overfit": overfit.compute(db, run_id=run_id),
     }

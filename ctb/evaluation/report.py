@@ -144,6 +144,29 @@ def validation_section(v: dict[str, Any] | None) -> list[str]:
         if g in d:
             out.append(f"- {g}: PH {d[g]['ph']} (threshold {d[g]['threshold']}), alarm {d[g]['alarm']}, recent rolling skill {d[g]['recent_skill']}")
     out.append("")
+    ov = v.get("overfit") or {}
+    if ov:
+        out += ["### Is this a discovery, or the best of a search?", ""]
+        tr, dsr, pbo = ov.get("trials") or {}, ov.get("deflated_sharpe") or {}, ov.get("pbo") or {}
+        if tr:
+            out.append(f"- Trials: {tr.get('n_trials')} ({tr.get('basis')}; {tr.get('runs')} runs).")
+        if dsr.get("status") == "ok":
+            out.append(
+                f"- Deflated Sharpe: {_f(dsr['sharpe'])} per trade (skew {_f(dsr['skew'])}, kurtosis {_f(dsr['kurtosis'])}, n={dsr['n']}). "
+                f"The best of {dsr['n_trials']} trials would show {_f(dsr['sr_benchmark'])} by luck alone "
+                f"({dsr['sr_std_basis']}), so P(true SR > that) = {_f(dsr['deflated_sharpe'])}: {dsr['verdict']}.")
+        elif dsr:
+            out.append(f"- Deflated Sharpe: not computable yet ({dsr.get('status')}; {dsr.get('n', 0)} closed trades, need {dsr.get('need')}).")
+        if pbo.get("status") == "ok":
+            out.append(
+                f"- PBO (CSCV, {pbo['splits']} splits of {pbo['blocks']} blocks, {pbo['configs']} configurations): {_f(pbo['pbo'])} "
+                f"— {pbo['verdict']}. Median logit {_f(pbo['median_logit'])}; the in-sample winner was configuration "
+                f"{', '.join(f'{k} ({v})' for k, v in (pbo.get('chosen_share') or {}).items()) or 'n/a'}.")
+        elif pbo:
+            out.append(f"- PBO: not computable yet ({pbo.get('status')}; {pbo.get('configs', 0)} configurations with enough closed trades, "
+                       f"need {pbo.get('need_configs', 3)}). A forward test that has only ever run one configuration has nothing to deflate against, "
+                       "and this line is how it says so.")
+        out.append("")
     return out
 
 
