@@ -105,9 +105,12 @@ def deflated_sharpe(returns: Sequence[float], n_trials: int, sr_std: float | Non
     """Probability that the observed Sharpe is not the best of `n_trials` lucky draws.
 
     `sr_std` is the dispersion of Sharpe ratios across the trials. It is not knowable from a single
-    series, so it is estimated from the sampling error of a Sharpe estimate under the null
-    (1/√n, the iid case) unless the caller has the trials' own spread to pass in. That choice is
-    stated in the output, because a deflation whose yardstick is hidden is not a measurement.
+    series, so unless the caller passes the trials' own spread it is the standard error of *this*
+    Sharpe estimate, `sqrt(denom/(n-1))`, with the same skew and kurtosis correction `psr` applies.
+    The iid Gaussian yardstick `1/√n` ignores those moments: too small whenever the returns are
+    left-tailed or fat-tailed, which are the cases where a Sharpe overstates what was earned, so it
+    is only used when the correction is undefined. Which yardstick was used is stated in the
+    output, because a deflation whose yardstick is hidden is not a measurement.
     """
     n = len(returns)
     if n < MIN_RETURNS:
@@ -116,8 +119,15 @@ def deflated_sharpe(returns: Sequence[float], n_trials: int, sr_std: float | Non
     if sd == 0:
         return {"status": "insufficient", "n": n, "reason": "no dispersion"}
     sr = mean / sd
-    yardstick = "sampling error of a Sharpe estimate under the null (1/sqrt(n))" if sr_std is None else "supplied"
-    scale = sr_std if sr_std is not None else 1.0 / math.sqrt(n)
+    denom = 1.0 - skew * sr + (kurt - 1.0) / 4.0 * sr**2
+    if sr_std is not None:
+        scale, yardstick = sr_std, "supplied"
+    elif denom > 0:
+        scale = math.sqrt(denom / (n - 1))
+        yardstick = "standard error of this Sharpe estimate, corrected for skew and kurtosis"
+    else:
+        scale = 1.0 / math.sqrt(n)
+        yardstick = "sampling error of a Sharpe estimate under the null (1/sqrt(n))"
     sr0 = expected_max_sr(max(1, int(n_trials)), scale)
     value = psr(returns, sr_star=sr0)
     return {
@@ -209,22 +219,35 @@ def pbo_cscv(matrix: Sequence[Sequence[float]], blocks: int = DEFAULT_BLOCKS) ->
     return {
         "status": "ok",
         "pbo": round(overfit / len(logits), 4),
+        "chance": round(_pbo_chance(configs), 4),
         "splits": len(logits),
         "configs": configs,
         "periods": periods,
         "blocks": blocks,
         "median_logit": round(statistics.median(logits), 4),
         "chosen_share": {str(k): round(v / len(logits), 3) for k, v in sorted(counts.items(), key=lambda kv: -kv[1])[:5]},
-        "verdict": _pbo_verdict(overfit / len(logits)),
+        "verdict": _pbo_verdict(overfit / len(logits), configs),
     }
 
 
-def _pbo_verdict(pbo: float) -> str:
-    if pbo >= 0.5:
-        return "the in-sample winner is a coin flip"
-    if pbo >= 0.3:
-        return "selection is weak"
-    return "selection holds up"
+def _pbo_chance(configs: int) -> float:
+    """The PBO a selection with no skill shows: the bottom-half share of `M` discrete ranks.
+
+    Under the null the in-sample winner's out-of-sample rank is uniform over `M` values, so chance
+    is `floor((M+1)/2)/M` — 0.50 at ten configurations, 0.60 at five, 0.67 at three. Comparing a
+    PBO against a flat 0.5 therefore calls chance "a coin flip" exactly where the rank granularity
+    is coarsest; five seeded random configurations measure 0.66, which is the floor, not a failure.
+    """
+    return math.floor((configs + 1) / 2) / configs
+
+
+def _pbo_verdict(pbo: float, configs: int) -> str:
+    chance = _pbo_chance(configs)
+    if pbo <= chance + 1e-9:
+        return "selection holds: no worse than the chance floor"
+    if pbo <= chance + 0.10:
+        return "at chance: consistent with a selection that has no skill"
+    return "the in-sample winner underperforms out of sample more often than chance"
 
 
 def count_trials(db: DB, *, run_id: int | None = None) -> dict[str, Any]:
@@ -236,16 +259,56 @@ def count_trials(db: DB, *, run_id: int | None = None) -> dict[str, Any]:
     output says which basis was used.
     """
     rows = db.query("SELECT id, config_json FROM runs" + (" WHERE id=?" if run_id else ""), [run_id] if run_id else [])
-    seen = set()
+    seen: set[str] = set()
+    configured = 0
     for r in rows:
-        cfg = r.get("config_json")
-        try:
-            seen.add(json.dumps(json.loads(cfg), sort_keys=True) if cfg else f"run:{r['id']}")
-        except (TypeError, ValueError):
+        key = _config_key(r.get("config_json"))
+        if key is None:
             seen.add(f"run:{r['id']}")
+        else:
+            configured += 1
+            seen.add(key)
     distinct = len(seen)
-    basis = "distinct run configurations" if distinct else "no runs recorded"
-    return {"n_trials": max(1, distinct), "runs": len(rows), "basis": basis}
+    if not rows:
+        basis = "no runs recorded"
+    elif configured == len(rows):
+        basis = "distinct run configurations"
+    elif configured:
+        basis = "distinct run configurations where recorded, run count for the rest"
+    else:
+        basis = "run count (configurations not recorded)"
+    return {
+        "n_trials": max(1, distinct),
+        "runs": len(rows),
+        "basis": basis,
+        "configurations_recorded": configured,
+    }
+
+
+def _config_key(cfg: Any) -> str | None:
+    """A stable key for one run configuration, or None when none was recorded.
+
+    `DB.query` decodes JSON columns, so `config_json` arrives as a dict from the real database and
+    as a string from a raw row or a fixture. Both have to key the same way. The first version of
+    this function called `json.loads` on whatever it was given: against the real database that
+    raised `TypeError` on every row, the handler read it as "no configuration", and every run was
+    counted as its own trial — so the deduplication this function exists for never executed. The
+    test passed because its fixture handed back a string, encoding an assumption the database does
+    not hold.
+    """
+    if cfg is None or cfg == "":
+        return None
+    if isinstance(cfg, (bytes, bytearray)):
+        cfg = cfg.decode("utf-8", "replace")
+    if isinstance(cfg, str):
+        try:
+            cfg = json.loads(cfg)
+        except ValueError:
+            return None
+    try:
+        return json.dumps(cfg, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        return None
 
 
 def matrix_from_trades(db: DB, *, run_id: int | None = None, blocks: int = DEFAULT_BLOCKS,

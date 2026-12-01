@@ -158,9 +158,10 @@ def validation_section(v: dict[str, Any] | None) -> list[str]:
         elif dsr:
             out.append(f"- Deflated Sharpe: not computable yet ({dsr.get('status')}; {dsr.get('n', 0)} closed trades, need {dsr.get('need')}).")
         if pbo.get("status") == "ok":
+            floor = f"against a chance floor of {_f(pbo['chance'])} " if pbo.get("chance") is not None else ""
             out.append(
                 f"- PBO (CSCV, {pbo['splits']} splits of {pbo['blocks']} blocks, {pbo['configs']} configurations): {_f(pbo['pbo'])} "
-                f"— {pbo['verdict']}. Median logit {_f(pbo['median_logit'])}; the in-sample winner was configuration "
+                f"{floor}— {pbo['verdict']}. Median logit {_f(pbo['median_logit'])}; the in-sample winner was configuration "
                 f"{', '.join(f'{k} ({v})' for k, v in (pbo.get('chosen_share') or {}).items()) or 'n/a'}.")
         elif pbo:
             out.append(f"- PBO: not computable yet ({pbo.get('status')}; {pbo.get('configs', 0)} configurations with enough closed trades, "
