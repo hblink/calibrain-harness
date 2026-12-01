@@ -86,8 +86,29 @@ def test_a_strong_result_survives_a_search_and_a_weak_one_does_not():
 
 def test_deflation_reports_its_yardstick():
     out = overfit.deflated_sharpe(returns(0.1, 1.0, 300), 50)
-    assert out["sr_std_basis"].startswith("sampling error")
+    assert "corrected for skew and kurtosis" in out["sr_std_basis"]
     assert out["sr_benchmark"] > 0
+
+
+def test_the_default_yardstick_is_the_moment_corrected_standard_error():
+    """The default must be sqrt(denom/(n-1)) with the same correction psr applies, so that the
+    deflation and the PSR make the same claim. It is not uniformly larger than 1/sqrt(n): the sign
+    follows the skew, and it is the left-tailed, fat-tailed case — the one where a Sharpe overstates
+    what was earned — that must come out more conservative than the Gaussian yardstick."""
+    xs = returns(0.15, 1.0, 500, seed=11)
+    out = overfit.deflated_sharpe(xs, 100)
+    n = len(xs)
+    mean, sd = statistics.fmean(xs), statistics.pstdev(xs)
+    sr = mean / sd
+    skew = sum((x - mean) ** 3 for x in xs) / n / sd**3
+    kurt = sum((x - mean) ** 4 for x in xs) / n / sd**4
+    denom = 1.0 - skew * sr + (kurt - 1.0) / 4.0 * sr**2
+    assert out["sr_std"] == pytest.approx(math.sqrt(denom / (n - 1)), rel=1e-3)
+    # Left-tailed and fat-tailed: the corrected yardstick must be the larger, more cautious one.
+    risky = [x - 0.15 * (x - 0.3) ** 2 for x in returns(0.3, 1.0, 500, seed=11)]
+    assert statistics.fmean(risky) > 0 and (sum((x - statistics.fmean(risky)) ** 3 for x in risky) < 0)
+    out = overfit.deflated_sharpe(risky, 100)
+    assert out["sr_std"] > 1.0 / math.sqrt(len(risky))
 
 
 def test_insufficient_data_is_said_not_guessed():
@@ -137,34 +158,74 @@ def test_pbo_refuses_what_it_cannot_answer():
     assert overfit.pbo_cscv([[0.1] * 10] * 3, blocks=10)["status"] == "insufficient"
 
 
+def test_the_chance_floor_follows_the_discrete_rank():
+    """With M configurations the bottom-half share of M ranks is floor((M+1)/2)/M, not 0.5."""
+    assert overfit._pbo_chance(3) == pytest.approx(2 / 3)
+    assert overfit._pbo_chance(5) == pytest.approx(0.6)
+    assert overfit._pbo_chance(10) == pytest.approx(0.5)
+
+
+def test_pbo_at_the_floor_is_called_chance_not_a_coin_flip():
+    """Five random configurations measure about 0.60, which is the floor. Judging them against a
+    flat 0.5 would call a selection with no skill a failure."""
+    assert "chance" in overfit._pbo_verdict(0.60, 5)
+    assert "coin" not in overfit._pbo_verdict(0.60, 5)
+    assert "underperforms" in overfit._pbo_verdict(0.85, 5)
+
+
+def test_pbo_reports_the_floor_it_is_judged_against():
+    rng = random.Random(21)
+    matrix = [[rng.gauss(0, 1) for _ in range(400)] for _ in range(5)]
+    out = overfit.pbo_cscv(matrix, blocks=10)
+    assert out["status"] == "ok"
+    assert out["chance"] == pytest.approx(0.6)
+
+
 # ---------- trials ----------
 
-class FakeDB:
-    def __init__(self, runs=None, trades=None):
-        self.runs = runs or []
-        self.trades = trades or []
+def runs_db(tmp_path, configs, name="runs.db"):
+    """A real database with one run per configuration, so the test drives the contract DB.query has.
 
-    def query(self, sql, params=None):
-        return self.runs if "FROM runs" in sql else self.trades
+    The first version of these tests used a fixture that returned `config_json` as a JSON string.
+    The real column is decoded on the way out, so the fixture asserted a contract the database does
+    not hold — and the deduplication could be broken without a test noticing.
+    """
+    from ctb.db import DB
+    db = DB(tmp_path / name)
+    for i, cfg in enumerate(configs, start=1):
+        db.conn.execute("INSERT INTO runs (id, name, config_json) VALUES (?,?,?)", (i, f"run{i}", cfg))
+    return db
 
 
-def test_identical_configurations_are_one_trial():
-    db = FakeDB(runs=[{"id": 1, "config_json": '{"model":"jev","tf":"5m"}'},
-                      {"id": 2, "config_json": '{"model":"jev","tf":"5m"}'},
-                      {"id": 3, "config_json": '{"model":"jev","tf":"15m"}'}])
+def test_identical_configurations_are_one_trial(tmp_path):
+    db = runs_db(tmp_path, ['{"model":"jev","tf":"5m"}', '{"model":"jev","tf":"5m"}', '{"model":"jev","tf":"15m"}'])
     out = overfit.count_trials(db)
     assert out["n_trials"] == 2
     assert out["runs"] == 3
+    assert out["basis"] == "distinct run configurations"
+    assert out["configurations_recorded"] == 3
 
 
-def test_missing_configuration_falls_back_to_the_run_count():
-    out = overfit.count_trials(FakeDB(runs=[{"id": 1, "config_json": None}, {"id": 2, "config_json": None}]))
+def test_a_parsed_configuration_and_a_string_one_key_the_same():
+    assert overfit._config_key({"model": "jev", "tf": "5m"}) == overfit._config_key('{"tf":"5m","model":"jev"}')
+
+
+def test_missing_configuration_falls_back_to_the_run_count(tmp_path):
+    out = overfit.count_trials(runs_db(tmp_path, [None, None]))
     assert out["n_trials"] == 2
-    assert "run" in out["basis"]
+    assert out["basis"] == "run count (configurations not recorded)"
+    assert out["configurations_recorded"] == 0
 
 
-def test_a_trial_count_never_drops_below_one():
-    assert overfit.count_trials(FakeDB())["n_trials"] == 1
+def test_a_mixed_record_says_which_basis_it_used(tmp_path):
+    out = overfit.count_trials(runs_db(tmp_path, ['{"a":1}', None]))
+    assert out["n_trials"] == 2
+    assert "where recorded" in out["basis"]
+
+
+def test_a_trial_count_never_drops_below_one(tmp_path):
+    from ctb.db import DB
+    assert overfit.count_trials(DB(tmp_path / "empty.db"))["n_trials"] == 1
 
 
 # ---------- wiring: the block reaches the report ----------
